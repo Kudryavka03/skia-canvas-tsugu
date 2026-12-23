@@ -870,8 +870,9 @@ mod arm_neon {
               acc_lo = vmlal_n_s16(acc_lo, vget_low_s16(r_vec), wy);
               acc_hi = vmlal_high_n_s16(acc_hi, r_vec, wy);
             }
-            let p0 = vqshrn_n_s32(acc_lo, 18);
-            let p01 = vqshrn_high_n_s32(p0, acc_hi, 18);
+            let s_lo = vshrq_n_s32(acc_lo, 18);
+            let s_hi = vshrq_n_s32(acc_hi, 18);
+            let p01 = vqmovn_high_s32(vqmovn_s32(s_lo), s_hi);
             let u8_8 = vqmovun_s16(p01);
             let u8_16 = vcombine_u8(u8_8, u8_8);
             let alpha_rep = vqtbl1_u8(u8_16, alpha_tbl);
