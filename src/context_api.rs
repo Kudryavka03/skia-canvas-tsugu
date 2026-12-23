@@ -680,6 +680,15 @@ pub fn measureText(mut cx: FunctionContext) -> JsResult<JsArray> {
   Ok(result)
 }
 
+pub fn measureTextWidth(mut cx: FunctionContext) -> JsResult<JsNumber> {
+  let this = cx.argument::<BoxedContext2D>(0)?;
+  let this = this.borrow();
+  let text = string_arg(&mut cx, 1, "text")?;
+  let width = opt_float_arg(&mut cx, 2);
+  let advance = this.measure_text_width(&text, width);
+  Ok(cx.number(advance))
+}
+
 pub fn outlineText(mut cx: FunctionContext) -> JsResult<JsValue> {
   let this = cx.argument::<BoxedContext2D>(0)?;
   let this = this.borrow_mut();
@@ -702,9 +711,22 @@ pub fn set_font(mut cx: FunctionContext) -> JsResult<JsUndefined> {
   let this = cx.argument::<BoxedContext2D>(0)?;
   let mut this = this.borrow_mut();
   if let Some(spec) = font_arg(&mut cx, 1)?{
+    if let Some(raw) = opt_string_arg(&mut cx, 2){
+      crate::font_library::store_font_spec(raw, spec.clone());
+    }
     this.set_font(spec);
   }
   Ok(cx.undefined())
+}
+
+pub fn setFontCached(mut cx: FunctionContext) -> JsResult<JsBoolean> {
+  let this = cx.argument::<BoxedContext2D>(0)?;
+  let raw = string_arg(&mut cx, 1, "font")?;
+  if let Some(spec) = crate::font_library::cached_font_spec(&raw){
+    this.borrow_mut().set_font(spec);
+    return Ok(cx.boolean(true))
+  }
+  Ok(cx.boolean(false))
 }
 
 pub fn get_fontStretch(mut cx: FunctionContext) -> JsResult<JsString> {

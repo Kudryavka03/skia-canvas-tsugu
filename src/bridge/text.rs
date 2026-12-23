@@ -382,6 +382,10 @@ impl Spacing{
     }
   }
 
+  pub fn cache_key(&self) -> (u32, &str, u32){
+    (self.raw_size.to_bits(), self.unit.as_str(), self.px_size.to_bits())
+  }
+
   pub fn to_string(&self) -> String{
     format!("{}{}", self.raw_size, self.unit)
   }
@@ -401,10 +405,16 @@ pub fn opt_spacing_arg<'a>(cx: &mut FunctionContext<'a>, idx:usize) -> NeonResul
 // Convert utf-8 byte indices -> utf-16 codepoint indices
 //
 
-pub struct Utf16Offsets(Vec<u32>); // u32 halves the table and still indexes any string a JS engine can hold
+pub enum Utf16Offsets{
+  Ascii(usize),
+  Table(Vec<u32>), // u32 halves the table and still indexes any string a JS engine can hold
+}
 
 impl Utf16Offsets{
   pub fn new(text:&str) -> Self{
+    if text.is_ascii(){
+      return Utf16Offsets::Ascii(text.len());
+    }
     let mut table = Vec::with_capacity(text.len() + 1);
     let mut offset = 0u32;
     for c in text.chars(){
@@ -414,11 +424,16 @@ impl Utf16Offsets{
       table.extend(std::iter::repeat(offset).take(c.len_utf8() - 1));
     }
     table.push(offset);
-    Utf16Offsets(table)
+    Utf16Offsets::Table(table)
   }
 
   pub fn range(&self, byte_range:&Range<usize>) -> Range<usize>{
-    let at = |byte:usize| self.0[byte.min(self.0.len() - 1)] as usize;
-    at(byte_range.start)..at(byte_range.end)
+    match self{
+      Utf16Offsets::Ascii(len) => byte_range.start.min(*len)..byte_range.end.min(*len),
+      Utf16Offsets::Table(table) => {
+        let at = |byte:usize| table[byte.min(table.len() - 1)] as usize;
+        at(byte_range.start)..at(byte_range.end)
+      }
+    }
   }
 }

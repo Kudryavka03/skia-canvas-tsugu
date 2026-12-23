@@ -206,9 +206,9 @@ impl Filter {
   }
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub enum FilterQuality{
-  None, Low, Medium, High
+  None, Low, Medium, High, Lanczos
 }
 
 #[derive(Copy, Clone)]
@@ -221,10 +221,11 @@ impl ImageFilter {
   pub fn sampling(&self) -> SamplingOptions {
     let quality = if self.smoothing { self.quality } else { FilterQuality::None };
     match quality {
-      FilterQuality::None   => SamplingOptions::new(FilterMode::Nearest, MipmapMode::None),
-      FilterQuality::Low    => SamplingOptions::new(FilterMode::Linear,  MipmapMode::Nearest),
-      FilterQuality::Medium => SamplingOptions::new(FilterMode::Linear,  MipmapMode::Linear),
-      FilterQuality::High   => SamplingOptions::new(FilterMode::Linear,  MipmapMode::Linear)
+      FilterQuality::None    => SamplingOptions::new(FilterMode::Nearest, MipmapMode::None),
+      FilterQuality::Low     => SamplingOptions::new(FilterMode::Linear,  MipmapMode::Nearest),
+      FilterQuality::Medium  => SamplingOptions::new(FilterMode::Linear,  MipmapMode::Linear),
+      FilterQuality::High    => SamplingOptions::new(FilterMode::Linear,  MipmapMode::Linear),
+      FilterQuality::Lanczos => SamplingOptions::new(FilterMode::Linear,  MipmapMode::Linear),
     }
   }
 

@@ -34,7 +34,15 @@ pub struct Typesetter{
 
 impl Typesetter{
   pub fn new(state:&State, text: &str, width:Option<f32>) -> Self {
-    let (char_style, mut graf_style, text_decoration, text_rendering, text_wrap) = state.typography();
+    Self::build(state, text, width, true)
+  }
+
+  pub fn new_for_width(state:&State, text: &str, width:Option<f32>) -> Self {
+    Self::build(state, text, width, false)
+  }
+
+  fn build(state:&State, text: &str, width:Option<f32>, need_baseline:bool) -> Self {
+    let (char_style, mut graf_style, text_decoration, text_rendering, text_wrap) = state.typography_ext(need_baseline);
 
     // if width is undefined, typeset w/ left alignment then shift later based on actual alignment
     let text_align = graf_style.text_align();
@@ -47,11 +55,15 @@ impl Typesetter{
     graf_style.set_letter_spacing_by_css_spec(true);
 
     // normalize all whitespace as plain spaces (except line breaks in textWrap mode)
-    let text = text.chars().map(|c| match c{
-      '\t' | '\r' | '\x0c' | '\x0b' => ' ',
-      '\n' | '\u{2028}' | '\u{2029}' if !text_wrap => ' ', // newline, line separator & paragraph separator
-      c => c
-    }).collect::<String>();
+    let text = if text.bytes().all(|b| b >= 0x20 || (text_wrap && b == b'\n')) && !text.contains(['\u{2028}', '\u{2029}']) {
+      text.to_string()
+    } else {
+      text.chars().map(|c| match c{
+        '\t' | '\r' | '\x0c' | '\x0b' => ' ',
+        '\n' | '\u{2028}' | '\u{2029}' if !text_wrap => ' ', // newline, line separator & paragraph separator
+        c => c
+      }).collect::<String>()
+    };
 
     let typefaces = FontLibrary::with_shared(|lib| lib.font_collection());
 
@@ -258,6 +270,46 @@ impl Typesetter{
     let ink_bounds = bounds.iter().map(|(ink, _)| *ink).reduce(Rect::join2).unwrap_or(Rect::new_empty());
     metrics.set_bounds(advance_bounds, ink_bounds);
     metrics
+  }
+
+  // fast horizontal advance width matching `metrics().width` without glyph path ink-bounds tracing
+  pub fn advance_width(&self) -> f64 {
+    if self.text.is_empty() {
+      return 0.0;
+    }
+    let paragraph = self.shape_text();
+    let n_lines = paragraph.line_number();
+    if n_lines == 0 {
+      return 0.0;
+    }
+    if !self.text_wrap && n_lines == 1 {
+      let range = self.utf16.range(&paragraph.get_actual_text_range(0, true));
+      return paragraph
+        .get_rects_for_range(range, RectHeightStyle::Tight, RectWidthStyle::Tight)
+        .iter()
+        .map(|tb| tb.rect)
+        .reduce(Rect::join2)
+        .map_or(0.0, |r| r.width() as f64);
+    }
+
+    let info = line_info(&paragraph);
+    let boxes = self.line_boxes(&paragraph, &info);
+    let offsets = self.line_offsets(&boxes, &info);
+    let mut min_left = f32::INFINITY;
+    let mut max_right = f32::NEG_INFINITY;
+    for (opt_box, &dx) in boxes.iter().zip(&offsets) {
+      if let Some(r) = opt_box
+        && r.right > r.left
+      {
+        min_left = min_left.min(r.left + dx);
+        max_right = max_right.max(r.right + dx);
+      }
+    }
+    if max_right > min_left {
+      (max_right - min_left) as f64
+    } else {
+      0.0
+    }
   }
 
   // outline the text as a single path

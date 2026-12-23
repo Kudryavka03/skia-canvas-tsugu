@@ -18,7 +18,7 @@ use skia_safe::{
 pub mod api;
 
 use crate::bridge::*;
-use crate::font_library::{FontLibrary, MetricsKey, cached_metrics};
+use crate::font_library::{FontLibrary, MetricsKey, cached_metrics, cached_width, current_font_generation};
 use crate::path::Path2D;
 use crate::drawlist::{Pen, Plotter};
 use crate::typography::{Typesetter, TextMetrics, Baseline, DecorationStyle, TextRendering, BaselineMetrics};
@@ -84,6 +84,8 @@ pub struct State{
   letter_spacing: Spacing,
   word_spacing: Spacing,
   line_height: Option<f32>,
+  font_gen: u32,
+  font_dirty: bool,
 }
 
 impl Default for State {
@@ -147,13 +149,15 @@ impl Default for State {
       letter_spacing: Spacing::default(),
       word_spacing: Spacing::default(),
       line_height: None,
+      font_gen: 0,
+      font_dirty: true,
     }
   }
 }
 
 impl State{
   // styling config for use by Typesetter
-  pub fn typography(&self) -> (TextStyle, ParagraphStyle, DecorationStyle, TextRendering, bool) {
+  pub fn typography_ext(&self, need_baseline:bool) -> (TextStyle, ParagraphStyle, DecorationStyle, TextRendering, bool) {
     let mut graf_style = self.graf_style.clone(); // inherit align & ltr/rtl settings
     graf_style.set_fake_missing_font_styles(self.font_synthesis && self.font_axes.allows_synthesis());
 
@@ -171,7 +175,9 @@ impl State{
     self.font_axes.apply(&mut char_style, self.font_stretch, self.font_oblique);
 
     // set vertical offset and horizontal spacing
-    char_style.set_baseline_shift(BaselineMetrics::for_style(&char_style).get_offset(self.text_baseline));
+    if need_baseline {
+      char_style.set_baseline_shift(BaselineMetrics::for_style(&char_style).get_offset(self.text_baseline));
+    }
     char_style.set_word_spacing(self.word_spacing.in_px(char_style.font_size()));
     char_style.set_letter_spacing(self.letter_spacing.in_px(char_style.font_size()) + self.font_axes.tracking(char_style.font_size()));
 
@@ -217,14 +223,14 @@ impl State{
   // font settings that cached measureText responses depend on
   pub fn metrics_key(&self, text:&str, width:Option<f32>) -> MetricsKey{
     use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = ahash::AHasher::default();
     (
       &self.font,
       (self.font_features.cache_key(), &self.font_kerning),
       (self.font_stretch.to_bits(), self.font_oblique.map(f32::to_bits)),
       self.font_axes.cache_key(),
-      self.letter_spacing.to_string(),
-      self.word_spacing.to_string(),
+      self.letter_spacing.cache_key(),
+      self.word_spacing.cache_key(),
       self.text_baseline as u8,
       self.graf_style.text_align() as i32,
       self.graf_style.text_direction() as i32,
@@ -686,6 +692,12 @@ impl Context2D{
     self.render_to_canvas(&paint, shadow_paint, |canvas, paint| match paint.mask_filter(){
       Some(_) => { canvas.draw_rect(dst_rect, paint); }, // shadows for opaque images can just use blurred rects
       None => {
+        if self.state.image_filter.smoothing
+          && self.state.image_filter.quality == FilterQuality::Lanczos
+          && crate::lanczos::draw_lanczos_to_canvas(canvas, image, src_rect, dst_rect, paint)
+        {
+          return;
+        }
         let sampling = self.state.image_filter.sampling();
         canvas.draw_image_rect_with_sampling_options(image, Some((src_rect, Strict)), dst_rect, sampling, paint);
       },
@@ -725,6 +737,15 @@ impl Context2D{
   }
 
   pub fn set_font(&mut self, spec: FontSpec){
+    let cur_gen = current_font_generation();
+    if !self.state.font_dirty
+      && self.state.font_gen == cur_gen
+      && self.state.font == spec.canonical
+      && self.state.char_style.typeface().is_some()
+    {
+      return;
+    }
+
     if let Some(new_style) = FontLibrary::with_shared(|lib|
       lib.update_style(&self.state.char_style, &spec)
     ){
@@ -738,12 +759,15 @@ impl Context2D{
       self.state.font_features.set_named(&spec.features);
       self.state.font_features.clear_tagged();
       self.resolve_font_axes();
+      self.state.font_gen = cur_gen;
+      self.state.font_dirty = false;
     }
   }
 
   pub fn set_font_variant(&mut self, variant:&str, features:&[(String, i32)]){
     self.state.font_variant = variant.to_string();
     self.state.font_features.set_named(features);
+    self.state.font_dirty = true;
   }
 
   pub fn set_font_width(&mut self, pct:f32){
@@ -752,11 +776,13 @@ impl Context2D{
     self.state.char_style.set_font_style(font_style);
     self.state.font_stretch = pct;
     self.resolve_font_axes();
+    self.state.font_dirty = true;
   }
 
   pub fn set_font_variation(&mut self, settings:Vec<(String, f32)>){
     self.state.font_axes.set_variations(settings);
     self.resolve_font_axes();
+    self.state.font_dirty = true;
   }
 
   pub fn set_font_instance(&mut self, name:&str) -> bool{
@@ -768,6 +794,7 @@ impl Context2D{
       }
     }
     self.resolve_font_axes();
+    self.state.font_dirty = true;
     true
   }
 
@@ -779,6 +806,7 @@ impl Context2D{
 
   pub fn set_font_feature_settings(&mut self, settings:Vec<(String, i32)>){
     self.state.font_features.set_tagged(settings);
+    self.state.font_dirty = true;
   }
 
   pub fn draw_text(&mut self, text: &str, x: f32, y: f32, width: Option<f32>, style:PaintStyle){
@@ -812,6 +840,12 @@ impl Context2D{
     // memoized text metrics (invalidated if the font state changes)
     cached_metrics(self.state.metrics_key(text, width), ||
       Typesetter::new(&self.state, text, width).metrics()
+    )
+  }
+
+  pub fn measure_text_width(&self, text: &str, width:Option<f32>) -> f64{
+    cached_width(self.state.metrics_key(text, width), ||
+      Typesetter::new_for_width(&self.state, text, width).advance_width()
     )
   }
 

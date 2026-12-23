@@ -45,6 +45,7 @@ pub fn to_filter_quality(mode_name:&str) -> Option<FilterQuality>{
     "low" => FilterQuality::Low,
     "medium" => FilterQuality::Medium,
     "high" => FilterQuality::High,
+    "lanczos" => FilterQuality::Lanczos,
     _ => return None
   };
   Some(mode)
@@ -55,6 +56,7 @@ pub fn from_filter_quality(mode:FilterQuality) -> String{
     FilterQuality::Low => "low",
     FilterQuality::Medium => "medium",
     FilterQuality::High => "high",
+    FilterQuality::Lanczos => "lanczos",
     _ => "low"
   }.to_string()
 }

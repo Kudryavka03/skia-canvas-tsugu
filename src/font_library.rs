@@ -4,7 +4,7 @@
 #![allow(non_snake_case)]
 use std::sync::{OnceLock};
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::fs;
 use std::path::Path;
@@ -311,7 +311,9 @@ impl FontLibrary{
   fn invalidate(&mut self){
     // the font collection and memo caches always need to be invalidated in tandem
     self.collection = None;
+    FONT_GENERATION.with(|g| g.set(g.get().wrapping_add(1).max(1)));
     METRICS_CACHE.with_borrow_mut(|cache| cache.clear());
+    WIDTH_CACHE.with_borrow_mut(|cache| cache.clear());
     OUTLINE_CACHE.with_borrow_mut(|cache| cache.clear());
   }
 
@@ -528,15 +530,32 @@ impl<K:Eq + Hash + Clone, V:Clone> GenCache<K, V>{
 // text metrics cache (memoizes repeated measureText calls)
 pub type MetricsKey = (u64, String, Option<u32>); // (state hash, text, maxWidth bits)
 const METRICS_CAP: usize = 2048;
+const WIDTH_CAP: usize = 4096;
+const FONT_SPEC_CAP: usize = 512;
 
 // glyph bounds cache (memoizes glyph outline -> bounds extraction)
 pub type OutlineKey = (u32, skia_safe::GlyphId, u32, bool, bool); // (typeface id, glyph, font size bits, fake bold, fake italic)
 const OUTLINE_CAP: usize = 16384;
 
 thread_local!(
+  static FONT_GENERATION: Cell<u32> = const{ Cell::new(1) };
+  static FONT_SPEC_CACHE: RefCell<GenCache<String, FontSpec>> = RefCell::new(GenCache::new(FONT_SPEC_CAP));
   static METRICS_CACHE: RefCell<GenCache<MetricsKey, Rc<TextMetrics>>> = RefCell::new(GenCache::new(METRICS_CAP));
+  static WIDTH_CACHE: RefCell<GenCache<MetricsKey, f64>> = RefCell::new(GenCache::new(WIDTH_CAP));
   static OUTLINE_CACHE: RefCell<GenCache<OutlineKey, Option<Rect>>> = RefCell::new(GenCache::new(OUTLINE_CAP));
 );
+
+pub fn current_font_generation() -> u32{
+  FONT_GENERATION.with(|g| g.get())
+}
+
+pub fn cached_font_spec(raw:&str) -> Option<FontSpec>{
+  FONT_SPEC_CACHE.with_borrow_mut(|cache| cache.get(&raw.to_string()))
+}
+
+pub fn store_font_spec(raw:String, spec:FontSpec){
+  FONT_SPEC_CACHE.with_borrow_mut(|cache| cache.put(raw, spec));
+}
 
 // retrieve (or compute) the full multi-line metrics for a given typesetting run
 pub fn cached_metrics(key:MetricsKey, compute:impl FnOnce() -> TextMetrics) -> Rc<TextMetrics>{
@@ -544,8 +563,24 @@ pub fn cached_metrics(key:MetricsKey, compute:impl FnOnce() -> TextMetrics) -> R
     return metrics
   }
   let metrics = Rc::new(compute()); // release the cache borrow to prevent reentrant deadlocks
+  WIDTH_CACHE.with_borrow_mut(|cache| cache.put(key.clone(), metrics.graf[0]));
   METRICS_CACHE.with_borrow_mut(|cache| cache.put(key, metrics.clone()));
   metrics
+}
+
+// retrieve (or compute) the fast horizontal advance width without allocating full TextMetrics
+pub fn cached_width(key:MetricsKey, compute:impl FnOnce() -> f64) -> f64{
+  if let Some(width) = WIDTH_CACHE.with_borrow_mut(|cache| cache.get(&key)){
+    return width
+  }
+  if let Some(metrics) = METRICS_CACHE.with_borrow_mut(|cache| cache.get(&key)){
+    let w = metrics.graf[0];
+    WIDTH_CACHE.with_borrow_mut(|cache| cache.put(key, w));
+    return w
+  }
+  let width = compute();
+  WIDTH_CACHE.with_borrow_mut(|cache| cache.put(key, width));
+  width
 }
 
 // retrieve (or compute) a glyph's precise bounds (`None` for glyphs without outlines)

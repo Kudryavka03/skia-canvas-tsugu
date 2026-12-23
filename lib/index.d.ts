@@ -196,6 +196,8 @@ export class Image extends EventEmitter{
   onerror: ((this: Image, error: Error) => any) | null;
   readonly complete: boolean
   decode(): Promise<Image>
+  /** Resample this image to exact integer dimensions using native Rust SIMD Lanczos-2 (or vector scale). */
+  resample(width: number, height: number): Image
 
   /** Release native state synchronously rather than waiting for the GC's deferred finalizers. Abandons an in-flight load, rejecting any pending `decode()`. The image may no longer be used after disposal. Can also be triggered via `using`. */
   dispose(): void
@@ -568,7 +570,7 @@ type Offset = [x: number, y: number] | number
 type QuadOrRect = [x1:number, y1:number, x2:number, y2:number, x3:number, y3:number, x4:number, y4:number] |
                   [left:number, top:number, right:number, bottom:number] | [width:number, height:number]
 type GlobalCompositeOperation = "clear" | "color" | "color-burn" | "color-dodge" | "copy" | "darken" | "destination" | "destination-atop" | "destination-in" | "destination-out" | "destination-over" | "difference" | "exclusion" | "hard-light" | "hue" | "lighten" | "lighter" | "luminosity" | "multiply" | "overlay" | "saturation" | "screen" | "soft-light" | "source-atop" | "source-in" | "source-out" | "source-over" | "xor";
-type ImageSmoothingQuality = "high" | "low" | "medium";
+type ImageSmoothingQuality = "high" | "low" | "medium" | "lanczos";
 
 type FontVariantKeyword = "normal" |
 /* alternates */ "historical-forms" |
@@ -784,7 +786,9 @@ interface CanvasText {
   /** [MDN Reference](https://developer.mozilla.org/docs/Web/API/CanvasRenderingContext2D/fillText) */
   fillText(text: string, x: number, y: number, maxWidth?: number): void;
   /** [MDN Reference](https://developer.mozilla.org/docs/Web/API/CanvasRenderingContext2D/measureText) */
-  measureText(text: string): TextMetrics;
+  measureText(text: string, maxWidth?: number): TextMetrics;
+  /** Fast zero-allocation horizontal advance width measurement matching `measureText(text, maxWidth).width`. */
+  measureTextWidth(text: string, maxWidth?: number): number;
   /** [MDN Reference](https://developer.mozilla.org/docs/Web/API/CanvasRenderingContext2D/strokeText) */
   strokeText(text: string, x: number, y: number, maxWidth?: number): void;
 }

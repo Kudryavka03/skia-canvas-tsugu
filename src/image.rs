@@ -256,6 +256,86 @@ pub fn set_data<'a>(mut cx: FunctionContext<'a>) -> NeonResult<Handle<'a, JsBool
   Ok(cx.boolean(drawable))
 }
 
+// Decode an encoded bitmap (PNG / JPEG / WEBP / GIF) asynchronously on Rayon into an eager N32 Premul raster
+#[allow(non_snake_case)]
+pub fn decodeData(mut cx: FunctionContext) -> JsResult<JsPromise> {
+  let this = cx.argument::<BoxedImage>(0)?;
+  let buffer = cx.argument::<JsBuffer>(1)?;
+  let data = Data::new_copy(buffer.as_slice(&cx));
+  let root = this.root(&mut cx);
+  let channel = cx.channel();
+  let (deferred, promise) = cx.promise();
+
+  rayon::spawn_fifo(move || {
+    let decoded = images::deferred_from_encoded_data(&data, None)
+      .and_then(|img| img.make_raster_image(None, CachingHint::Disallow));
+
+    deferred.settle_with(&channel, move |mut cx| {
+      let this = root.into_inner(&mut cx);
+      let mut this = this.borrow_mut();
+      this.autosized = false;
+      let new_content = match decoded {
+        Some(image) => Content::Bitmap(image),
+        None => Content::Broken,
+      };
+      this.content.replace(new_content);
+      let bytes = this.content.native_bytes();
+      this.footprint.set(bytes);
+      let drawable = this.content.is_drawable();
+      drop(this);
+      Ok(cx.boolean(drawable))
+    });
+  });
+
+  Ok(promise)
+}
+
+// Resample an Image directly in native Rust SIMD Lanczos-2 (or vector scale) without PNG re-encoding
+pub fn resample(mut cx: FunctionContext) -> JsResult<BoxedImage> {
+  let this = cx.argument::<BoxedImage>(0)?;
+  let w = float_arg_or_bail(&mut cx, 1, "width")?.round() as i32;
+  let h = float_arg_or_bail(&mut cx, 2, "height")?.round() as i32;
+  if w <= 0 || h <= 0 {
+    return cx.throw_range_error("Dimensions must be non-zero");
+  }
+
+  let (src_str, content) = {
+    let borrowed = this.borrow();
+    (borrowed.src.clone(), borrowed.content.clone())
+  };
+
+  let sk_img = match content {
+    Content::Bitmap(img) => crate::lanczos::resample_sk_image_exact(&img, w, h),
+    Content::Vector(pict, size, space) => {
+      let sx = w as f32 / size.width.max(1e-6);
+      let sy = h as f32 / size.height.max(1e-6);
+      let matrix = Matrix::scale((sx, sy));
+      images::deferred_from_picture(
+        pict,
+        (w, h),
+        Some(&matrix),
+        None,
+        skia_safe::image::BitDepth::U8,
+        Some(space),
+        skia_safe::SurfaceProps::default(),
+      )
+      .and_then(|lazy| lazy.make_raster_image(None, CachingHint::Disallow))
+    }
+    _ => None,
+  };
+
+  let Some(resampled) = sk_img else {
+    return cx.throw_error("Could not resample image");
+  };
+
+  let mut out = Image::default();
+  out.src = src_str;
+  out.content = Content::Bitmap(resampled);
+  let bytes = out.content.native_bytes();
+  out.footprint.set(bytes);
+  Ok(cx.boxed(RefCell::new(out)))
+}
+
 pub fn dispose(mut cx: FunctionContext) -> JsResult<JsUndefined> {
   // Synchronously release decoded/loaded content (rather than waiting until for the next event
   // loop tick gets around to calling Drop). Using the image after disposal is caught by js

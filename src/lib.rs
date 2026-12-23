@@ -5,6 +5,7 @@ mod context;
 mod path;
 mod drawlist;
 mod image;
+mod lanczos;
 mod svg;
 mod pdf;
 mod filter;
@@ -54,6 +55,8 @@ fn main(mut cx: ModuleContext) -> NeonResult<()> {
   cx.export_function("Image_get_src", image::get_src)?;
   cx.export_function("Image_set_src", image::set_src)?;
   cx.export_function("Image_set_data", image::set_data)?;
+  cx.export_function("Image_decodeData", image::decodeData)?;
+  cx.export_function("Image_resample", image::resample)?;
   cx.export_function("Image_dispose", image::dispose)?;
   cx.export_function("Image_get_width", image::get_width)?;
   cx.export_function("Image_get_height", image::get_height)?;
@@ -216,9 +219,11 @@ fn main(mut cx: ModuleContext) -> NeonResult<()> {
   cx.export_function("CanvasRenderingContext2D_fillText", ctx::fillText)?;
   cx.export_function("CanvasRenderingContext2D_strokeText", ctx::strokeText)?;
   cx.export_function("CanvasRenderingContext2D_measureText", ctx::measureText)?;
+  cx.export_function("CanvasRenderingContext2D_measureTextWidth", ctx::measureTextWidth)?;
   cx.export_function("CanvasRenderingContext2D_outlineText", ctx::outlineText)?;
   cx.export_function("CanvasRenderingContext2D_get_font", ctx::get_font)?;
   cx.export_function("CanvasRenderingContext2D_set_font", ctx::set_font)?;
+  cx.export_function("CanvasRenderingContext2D_setFontCached", ctx::setFontCached)?;
   cx.export_function("CanvasRenderingContext2D_get_textAlign", ctx::get_textAlign)?;
   cx.export_function("CanvasRenderingContext2D_set_textAlign", ctx::set_textAlign)?;
   cx.export_function("CanvasRenderingContext2D_get_textBaseline", ctx::get_textBaseline)?;
