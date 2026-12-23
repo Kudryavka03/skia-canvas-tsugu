@@ -157,6 +157,10 @@ impl Pages{
   pub fn holds_live_rasters(&self) -> bool{
     self.map.values().any(|entry| entry.bytes > 0)
   }
+
+  pub fn has_page(&self, page_id:usize) -> bool{
+    self.map.keys().any(|key| key.version.id == page_id)
+  }
 }
 
 
@@ -193,6 +197,10 @@ impl Snapshot{
   }
 
   // caching exports is gated by a store-on-second-export rule
+  pub fn was_seen(&self) -> bool{
+    self.seen
+  }
+
   pub fn recur(&mut self) -> bool{
     let seen = self.seen;
     self.seen = true;

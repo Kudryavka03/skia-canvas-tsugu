@@ -795,14 +795,27 @@ mod arm_neon {
       }
       let sx_start = x_kernel.offsets[ox] as usize;
       unsafe {
-        let mut acc = vdupq_n_s32(512);
-        for kx in 0..sx_count {
+        let mut acc0 = vdupq_n_s32(512);
+        let mut acc1 = vdupq_n_s32(0);
+        let mut kx = 0usize;
+        while kx + 2 <= sx_count {
+          let i0 = (idx_slice[sx_start + kx] as usize).min(s_pixels - 1);
+          let i1 = (idx_slice[sx_start + kx + 1] as usize).min(s_pixels - 1);
+          let p0 = std::ptr::read_unaligned(s_ptr.add(i0 * 4) as *const u32);
+          let p1 = std::ptr::read_unaligned(s_ptr.add(i1 * 4) as *const u32);
+          let s16_0 = vreinterpret_s16_u16(vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(p0)))));
+          let s16_1 = vreinterpret_s16_u16(vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(p1)))));
+          acc0 = vmlal_n_s16(acc0, s16_0, w_slice[sx_start + kx]);
+          acc1 = vmlal_n_s16(acc1, s16_1, w_slice[sx_start + kx + 1]);
+          kx += 2;
+        }
+        if kx < sx_count {
           let i0 = (idx_slice[sx_start + kx] as usize).min(s_pixels - 1);
           let p0 = std::ptr::read_unaligned(s_ptr.add(i0 * 4) as *const u32);
-          let u8s = vreinterpret_u8_u32(vdup_n_u32(p0));
-          let s16s = vreinterpret_s16_u16(vget_low_u16(vmovl_u8(u8s)));
-          acc = vmlal_n_s16(acc, s16s, w_slice[sx_start + kx]);
+          let s16_0 = vreinterpret_s16_u16(vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(p0)))));
+          acc0 = vmlal_n_s16(acc0, s16_0, w_slice[sx_start + kx]);
         }
+        let acc = vaddq_s32(acc0, acc1);
         let shifted = vshrn_n_s32(acc, 10);
         vst1_s16(r_ptr.add(d), shifted);
       }
@@ -1073,7 +1086,7 @@ fn resample_with_sk_image(
     );
 
     let out_info = ImageInfo::new((out_w as i32, out_h as i32), color_type, out_alpha, color_space);
-    images::raster_from_data(&out_info, skia_safe::Data::new_copy(&out_buf), out_stride)
+    images::raster_from_data(&out_info, skia_safe::Data::new_with_owner(out_buf), out_stride)
   };
 
   // Fast path 1: zero-copy direct Pixmap borrow when already N32 Premul/Opaque raster

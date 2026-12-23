@@ -298,6 +298,11 @@ impl Cache<'_>{
     self.with(|store| store.holds_live_rasters()) || readback::holds_live_surfaces()
   }
 
+  // whether any cached raster currently exists for the given page id
+  pub fn has_page(&self, page_id:usize) -> bool{
+    self.with(|store| store.pages.has_page(page_id))
+  }
+
   // drop everything reachable from here (called just before a GPU context is retired)
   pub fn clear(&self){
     self.with(|store| store.clear());

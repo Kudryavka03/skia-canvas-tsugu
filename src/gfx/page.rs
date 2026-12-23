@@ -1,9 +1,12 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::Path as FilePath;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use rayon::prelude::*;
 use neon::prelude::*;
+use neon::types::buffer::TypedArray;
 use skia_safe::{
   svg::{self, canvas::Flags},
   image::BitDepth, images, pdf, BlendMode,
@@ -80,12 +83,69 @@ impl PageRef{
 #[derive(Clone, Copy)]
 pub enum Replay<'a>{
   Raster(Cache<'a>), // bitmap: resolve page refs to cached rasters where applicable (see `resolve`)
+  RasterSelective(Cache<'a>, &'a HashSet<usize, ahash::RandomState>), // bitmap: resolve only multi-use or already-cached page refs
   Vector,            // pdf: replay page refs inside transparency layers, keeping their content as geometry
   Geometry,          // svg: no transparency layers at all (Skia's SVG support lacks them)
 }
 
 impl Replay<'_>{
   fn isolates(&self) -> bool{ !matches!(self, Replay::Geometry) }
+}
+
+pub enum EncodedOutput {
+  Bytes(Vec<u8>),
+  JpegDpi { data: skia_safe::Data, dpi: [u8; 5] },
+}
+
+impl EncodedOutput {
+  pub fn into_js_buffer<'a>(&self, cx: &mut FunctionContext<'a>) -> JsResult<'a, JsBuffer> {
+    match self {
+      EncodedOutput::Bytes(bytes) => JsBuffer::from_slice(cx, bytes),
+      EncodedOutput::JpegDpi { data, dpi } => {
+        let src = data.as_bytes();
+        let mut buffer = cx.buffer(src.len())?;
+        let dst = buffer.as_mut_slice(cx);
+        dst.copy_from_slice(src);
+        if dst.len() >= 18 {
+          dst[13..18].copy_from_slice(dpi);
+        }
+        Ok(buffer)
+      }
+    }
+  }
+
+  pub fn into_js_buffer_task<'a>(&self, cx: &mut TaskContext<'a>) -> JsResult<'a, JsBuffer> {
+    match self {
+      EncodedOutput::Bytes(bytes) => JsBuffer::from_slice(cx, bytes),
+      EncodedOutput::JpegDpi { data, dpi } => {
+        let src = data.as_bytes();
+        let mut buffer = cx.buffer(src.len())?;
+        let dst = buffer.as_mut_slice(cx);
+        dst.copy_from_slice(src);
+        if dst.len() >= 18 {
+          dst[13..18].copy_from_slice(dpi);
+        }
+        Ok(buffer)
+      }
+    }
+  }
+
+  pub fn write_to_file(&self, path: &FilePath) -> std::io::Result<()> {
+    match self {
+      EncodedOutput::Bytes(bytes) => fs::write(path, bytes),
+      EncodedOutput::JpegDpi { data, dpi } => {
+        let src = data.as_bytes();
+        let mut file = fs::File::create(path)?;
+        if src.len() >= 18 {
+          file.write_all(&src[..13])?;
+          file.write_all(dpi)?;
+          file.write_all(&src[18..])
+        } else {
+          file.write_all(src)
+        }
+      }
+    }
+  }
 }
 
 // which version of a page's content a raster holds: its identity, bounds revision, & layer count.
@@ -449,18 +509,60 @@ impl Page{
     ImageInfo::new(self.scaled_dimensions(opts.density), opts.color_type, alpha_type, Some(self.color_space.clone()))
   }
 
+  // collect ids of child pages referenced 2+ times within this page's hierarchy
+  fn collect_multi_use_pages(&self) -> HashSet<usize, ahash::RandomState> {
+    fn walk(page: &Page, counts: &mut HashMap<usize, u32, ahash::RandomState>) {
+      for layer in page.layers.iter() {
+        if let Layer::Page(page_ref) = layer {
+          let count = counts.entry(page_ref.page.id).or_insert(0);
+          *count += 1;
+          // only descend on first visit; if a parent is used twice, its children don't need extra traversal
+          if *count == 1 {
+            walk(&page_ref.page, counts);
+          }
+        }
+      }
+    }
+    let mut counts: HashMap<usize, u32, ahash::RandomState> = HashMap::default();
+    walk(self, &mut counts);
+    counts.into_iter().filter_map(|(id, n)| (n >= 2).then_some(id)).collect()
+  }
+
   // draw all or a slice of the page's layers into a canvas, optionally adding a matrix transform to each.
   // the `replay` mode selects how isolation groups are handled (for bitmaps vs PDF vs SVG)
   pub fn playback_from(&self, canvas:&SkCanvas, first:usize, matrix:Option<&Matrix>, replay:Replay){
+    let viewport = match replay {
+      Replay::Raster(_) | Replay::RasterSelective(_, _) if canvas.image_info().color_type() != ColorType::Unknown => {
+        let dims = canvas.image_info().dimensions();
+        (dims.width > 0 && dims.height > 0).then(|| (dims.width as f32, dims.height as f32))
+      }
+      _ => None,
+    };
+
     for layer in self.layers.iter().skip(first){
       match layer{
         Layer::Ops(pict) => { canvas.draw_picture(pict, matrix, None); },
         Layer::Page(page_ref) => {
+          // fast viewport cull: skip child pages completely outside this surface/strip's device bounds
+          if let Some((vw, vh)) = viewport {
+            let dev_bounds = canvas.local_to_device_as_3x3().map_rect(page_ref.bounds_in(matrix)).0;
+            if dev_bounds.bottom <= 0.0 || dev_bounds.top >= vh || dev_bounds.right <= 0.0 || dev_bounds.left >= vw {
+              continue;
+            }
+          }
+
           let total = match matrix{ Some(m) => Matrix::concat(m, &page_ref.matrix), None => page_ref.matrix };
 
           // use resolve() to pre-rasterize where possible (raster destination, unflipped, axis-aligned)
           let resolved = match replay{
             Replay::Raster(cache) => Self::resolve(cache, canvas, page_ref, &total),
+            Replay::RasterSelective(cache, multi_use) => {
+              if multi_use.contains(&page_ref.page.id) || cache.has_page(page_ref.page.id) {
+                Self::resolve(cache, canvas, page_ref, &total)
+              } else {
+                None
+              }
+            }
             _ => None,
           };
 
@@ -580,7 +682,61 @@ impl Page{
     self.flatten(matte, Replay::Vector)
   }
 
-  pub fn encoded_as(&self, options:ExportOptions, engine:RenderingEngine) -> Result<Vec<u8>, String> {
+  // Multi-core horizontal-strip CPU rasterization into a single contiguous N32 Premul bitmap
+  fn rasterize_cpu_parallel(&self, img_info: &ImageInfo, opts: &ExportOptions) -> Option<SkImage> {
+    let w = img_info.width();
+    let h = img_info.height();
+    let threads = rayon::current_num_threads();
+    if threads < 2 || w <= 0 || h < (threads as i32 * 32) || (w as usize) * (h as usize) < 200_000 {
+      return None;
+    }
+
+    let row_bytes = img_info.min_row_bytes();
+    let total_rows = h as usize;
+    let num_strips = threads.min(total_rows / 32).clamp(2, 16);
+    let rows_per_strip = total_rows.div_ceil(num_strips);
+
+    let mut pixels = vec![0u8; row_bytes * total_rows];
+    let color_space = img_info.color_space();
+    let props = opts.surface_props();
+    let density = opts.density;
+    let matte = opts.matte;
+    let multi_use = self.collect_multi_use_pages();
+
+    let ok = pixels
+      .par_chunks_mut(rows_per_strip * row_bytes)
+      .enumerate()
+      .all(|(strip_idx, strip_buf)| {
+        let y0 = strip_idx * rows_per_strip;
+        let strip_h = (strip_buf.len() / row_bytes) as i32;
+        if strip_h <= 0 {
+          return true;
+        }
+        let strip_info = ImageInfo::new_n32_premul((w, strip_h), color_space.clone());
+        let Some(mut surface) = skia_safe::surfaces::wrap_pixels(&strip_info, strip_buf, Some(row_bytes), Some(&props)) else {
+          return false;
+        };
+        {
+          let canvas = surface.canvas();
+          let mut root_matrix = Matrix::translate((0.0, -(y0 as f32)));
+          root_matrix.pre_scale((density, density), None);
+          canvas.set_matrix(&root_matrix.into());
+          self.playback_from(canvas, 0, None, Replay::RasterSelective(Cache::shared(), &multi_use));
+          if let Some(color) = matte {
+            canvas.draw_color(color, BlendMode::DstOver);
+          }
+        }
+        true
+      });
+
+    if !ok {
+      return None;
+    }
+
+    images::raster_from_data(img_info, skia_safe::Data::new_with_owner(pixels), row_bytes)
+  }
+
+  pub fn encoded_as(&self, options:ExportOptions, engine:RenderingEngine) -> Result<EncodedOutput, String> {
     if self.bounds.is_empty(){
       return Err("Width and height must be non-zero to generate an image".to_string())
     }
@@ -594,14 +750,14 @@ impl Page{
         let mut pdf_bytes = Vec::new();
         let metadata = pdf_metadata(quality, density);
         self.append_to(pdf_document(&mut pdf_bytes, &metadata), matte)?.close();
-        Ok(pdf_bytes)
+        Ok(EncodedOutput::Bytes(pdf_bytes))
       }
 
       "svg" => {
         let canvas = svg::Canvas::new(Rect::from_size(size), options.svg_flags());
         let picture = self.flatten(matte, Replay::Geometry).ok_or("Could not generate an image")?;
         canvas.draw_picture(&picture, None, None);
-        Ok(canvas.end().as_bytes().to_vec())
+        Ok(EncodedOutput::Bytes(canvas.end().as_bytes().to_vec()))
       }
 
       // handle bitmap formats using (potentially gpu-backed) rasterizer
@@ -617,6 +773,36 @@ impl Page{
           let color_space = page.color_space.clone(); // an export always renders in its page's space
           let img_info = ImageInfo::new_n32_premul(page.scaled_dimensions(opts.density), Some(color_space.clone()));
           let cached = may_snapshot(page.depth()); // shallow pages re-render cheaply; don't spend a slot
+
+          // Check export snapshot cache first when eligible
+          let mut has_prior_export = false;
+          if cached && matches!(engine, RenderingEngine::CPU) {
+            has_prior_export = cache.export(&page, &opts, &color_space, |snap, config| {
+              snap.accepts(&page, config) || snap.was_seen()
+            });
+          }
+
+          // Multi-core parallel strip rasterization fast path for single-shot CPU exports
+          if matches!(engine, RenderingEngine::CPU) && !has_prior_export {
+            if let Some(parallel_img) = page.rasterize_cpu_parallel(&img_info, &opts) {
+              if cached {
+                // Record first-pass `seen = true` marker in snapshot cache so a 2nd export of the same canvas still snapshots
+                cache.export(&page, &opts, &color_space, |snap, _| { snap.recur(); });
+              }
+              return match opts.format.as_str() {
+                "raw" => {
+                  let dst_info = page.raw_info(&opts);
+                  let mut buffer: Vec<u8> = vec![0; dst_info.compute_min_byte_size()];
+                  match parallel_img.read_pixels(&dst_info, &mut buffer, dst_info.min_row_bytes(), (0, 0), skia_safe::image::CachingHint::Disallow) {
+                    true => Ok(Rendered::Raw(buffer)),
+                    false => Err(format!("Could not encode as raw ({:?})", opts.color_type)),
+                  }
+                }
+                _ => Ok(Rendered::Encodable(parallel_img)),
+              };
+            }
+          }
+
           let mut surface = engine.make_surface(&img_info, &opts, !cached)?;
           let canvas = surface.canvas();
 
@@ -634,9 +820,10 @@ impl Page{
           };
 
 
-          // replay the layers the snapshot doesn't already cover
+          // replay the layers the snapshot doesn't already cover (skipping offscreen resolve for 1-use ephemeral child pages)
           canvas.set_matrix(&Matrix::scale((opts.density, opts.density)).into());
-          page.playback_from(canvas, first, None, Replay::Raster(cache));
+          let multi_use = page.collect_multi_use_pages();
+          page.playback_from(canvas, first, None, Replay::RasterSelective(cache, &multi_use));
 
           // cache the raster as the backdrop for the next export of the same page
           if keep && let Some(image) = surface.image_snapshot_with_bounds(img_info.bounds()){
@@ -682,7 +869,7 @@ impl Page{
         })?;
 
         let image = match rendered{
-          Rendered::Raw(buffer) => return Ok(buffer),
+          Rendered::Raw(buffer) => return Ok(EncodedOutput::Bytes(buffer)),
           Rendered::Encodable(image) => image,
           Rendered::Pending(transfer) => transfer.wait()
             .ok_or("Could not read canvas contents (GPU context lost)".to_string())?,
@@ -696,7 +883,7 @@ impl Page{
             let raw_info = self.raw_info(&options);
             let mut buffer: Vec<u8> = vec![0; raw_info.compute_min_byte_size()];
             match image.read_pixels(&raw_info, &mut buffer, raw_info.min_row_bytes(), (0,0), skia_safe::image::CachingHint::Disallow){
-              true => Some(buffer),
+              true => Some(EncodedOutput::Bytes(buffer)),
               false => return Err(format!("Could not encode as raw ({:?})", options.color_type))
             }
           }
@@ -712,39 +899,46 @@ impl Page{
             };
 
             jpeg_encoder::encode_image(context, &image, &jpg_opts).map(|data|{
-              let mut bytes = data.as_bytes().to_vec();
               let [l, r] = (72 * density as u16).to_be_bytes();
-              bytes.splice(13..18, [1, l, r, l, r].iter().cloned());
-              bytes
+              EncodedOutput::JpegDpi { data, dpi: [1, l, r, l, r] }
             })
           }
 
           "png" => {
-            let mut png_opts = png_encoder::Options::default();
-            png_opts.filter_flags = filters.flags_for(&image);
-            png_opts.z_lib_level = match quality{
+            let filter_flag = filters.flags_for(&image);
+            let z_lib_level = match quality{
               // use `quality` to control zlib 'effort' (defaulting to 6)
               q if q < 0.925 => ((q / 0.92 * 6.0).round() as i32).clamp(1, 6),
               q => (7.0 + (q - 0.925) / 0.075 * 2.0).round() as i32
             };
 
-            png_encoder::encode_image(context, &image, &png_opts).map(|data|{
-              let mut bytes = data.as_bytes().to_vec();
-              let mut digest = CRC32.digest();
-              let [a, b, c, d] = ((72.0 * density * 39.3701) as u32).to_be_bytes();
-              let phys = vec![
-                b'p', b'H', b'Y', b's',
-                a, b, c, d, // x-dpi
-                a, b, c, d, // y-dpi
-                1, // dots per meter
-              ];
-              digest.update(&phys);
+            // Fast path: multi-core SIMD zlib-rs parallel PNG encoder (sRGB N32)
+            if let Some(fast_bytes) = crate::fast_png::encode_png_fast(&image, filter_flag, z_lib_level, density) {
+              Some(EncodedOutput::Bytes(fast_bytes))
+            } else {
+              // Fallback for Display-P3 ICC profile or non-N32 color types
+              let mut png_opts = png_encoder::Options::default();
+              png_opts.filter_flags = filter_flag;
+              png_opts.z_lib_level = z_lib_level;
 
-              let length = 9u32.to_be_bytes().to_vec();
-              let checksum = digest.finalize().to_be_bytes().to_vec();
-              bytes.splice(33..33, [length, phys, checksum].concat());
-              bytes
-            })
+              png_encoder::encode_image(context, &image, &png_opts).map(|data|{
+                let mut bytes = data.as_bytes().to_vec();
+                let mut digest = CRC32.digest();
+                let [a, b, c, d] = ((72.0 * density * 39.3701) as u32).to_be_bytes();
+                let phys = vec![
+                  b'p', b'H', b'Y', b's',
+                  a, b, c, d, // x-dpi
+                  a, b, c, d, // y-dpi
+                  1, // dots per meter
+                ];
+                digest.update(&phys);
+
+                let length = 9u32.to_be_bytes().to_vec();
+                let checksum = digest.finalize().to_be_bytes().to_vec();
+                bytes.splice(33..33, [length, phys, checksum].concat());
+                EncodedOutput::Bytes(bytes)
+              })
+            }
           }
 
           "webp" => {
@@ -776,7 +970,7 @@ impl Page{
               let file_size = ((bytes.len() - 8) as u32).to_le_bytes();
               bytes.splice(4..8, file_size.iter().cloned());
 
-              bytes
+              EncodedOutput::Bytes(bytes)
             })
           }
           _ => return Err(format!("Unsupported file format {}", format))
@@ -788,7 +982,7 @@ impl Page{
   pub fn write(&self, filename: &str, options:ExportOptions, engine:RenderingEngine) -> Result<(), String> {
     let path = FilePath::new(&filename);
     let data = self.encoded_as(options, engine)?;
-    fs::write(path, data).map_err(|why|
+    data.write_to_file(path).map_err(|why|
       format!("{}: \"{}\"", why, path.display())
     )
   }

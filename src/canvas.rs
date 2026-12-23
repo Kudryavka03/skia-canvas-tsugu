@@ -4,7 +4,7 @@ use neon::prelude::*;
 use skia_safe::SurfaceProps;
 use serde_json::json;
 use crate::bridge::*;
-use crate::gfx::page::{ExportOptions, pages_arg};
+use crate::gfx::page::{EncodedOutput, ExportOptions, pages_arg};
 use crate::gfx;
 
 pub type BoxedCanvas = JsBox<RefCell<Canvas>>;
@@ -138,7 +138,7 @@ pub fn toBuffer(mut cx: FunctionContext) -> JsResult<JsPromise> {
   rayon::spawn_fifo(move || {
     let result = {
       if options.format=="pdf" && pages.len() > 1 {
-        pages.as_pdf(options)
+        pages.as_pdf(options).map(EncodedOutput::Bytes)
       }else{
         pages.first().encoded_as(options, pages.engine)
       }
@@ -146,8 +146,7 @@ pub fn toBuffer(mut cx: FunctionContext) -> JsResult<JsPromise> {
 
     deferred.settle_with(&channel, move |mut cx| {
       let data = result.or_else(|err| cx.throw_error(err))?;
-      let buffer = JsBuffer::from_slice(&mut cx, &data)?;
-      Ok(buffer)
+      data.into_js_buffer_task(&mut cx)
     });
   });
 
@@ -161,7 +160,7 @@ pub fn toBufferSync(mut cx: FunctionContext) -> JsResult<JsValue> {
 
   let encoded = {
     if options.format=="pdf" && pages.len() > 1 {
-      pages.as_pdf(options)
+      pages.as_pdf(options).map(EncodedOutput::Bytes)
     }else{
       pages.first().encoded_as(options, pages.engine)
     }
@@ -169,7 +168,7 @@ pub fn toBufferSync(mut cx: FunctionContext) -> JsResult<JsValue> {
 
   match encoded{
     Ok(data) => {
-      let buffer = JsBuffer::from_slice(&mut cx, &data)?;
+      let buffer = data.into_js_buffer(&mut cx)?;
       Ok(buffer.upcast::<JsValue>())
     },
     Err(msg) => cx.throw_error(msg)
