@@ -21,7 +21,7 @@ vulkan = ["skia-safe/vulkan", "skia-safe/ganesh", "winit?/rwh_05", "dep:ash", "d
 window = ["dep:winit", "dep:spin_sleep", "dep:drm", "dep:windows-sys", "dep:objc2-core-foundation", "dep:objc2-core-video"] # enabled by either gpu backend
 
 [dependencies]
-neon = { version = "1.0", features = ["sys"] }
+neon = { version = "1.0", features = ["sys", "external-buffers"] }
 libc = "0.2"
 libloading = "0.9"
 crc = "^3.0"

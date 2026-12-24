@@ -98,32 +98,32 @@ pub enum EncodedOutput {
 }
 
 impl EncodedOutput {
-  pub fn into_js_buffer<'a>(&self, cx: &mut FunctionContext<'a>) -> JsResult<'a, JsBuffer> {
+  pub fn into_js_buffer<'a>(self, cx: &mut FunctionContext<'a>) -> JsResult<'a, JsBuffer> {
     match self {
-      EncodedOutput::Bytes(bytes) => JsBuffer::from_slice(cx, bytes),
+      EncodedOutput::Bytes(bytes) => Ok(JsBuffer::external(cx, bytes)),
       EncodedOutput::JpegDpi { data, dpi } => {
         let src = data.as_bytes();
         let mut buffer = cx.buffer(src.len())?;
         let dst = buffer.as_mut_slice(cx);
         dst.copy_from_slice(src);
         if dst.len() >= 18 {
-          dst[13..18].copy_from_slice(dpi);
+          dst[13..18].copy_from_slice(&dpi);
         }
         Ok(buffer)
       }
     }
   }
 
-  pub fn into_js_buffer_task<'a>(&self, cx: &mut TaskContext<'a>) -> JsResult<'a, JsBuffer> {
+  pub fn into_js_buffer_task<'a>(self, cx: &mut TaskContext<'a>) -> JsResult<'a, JsBuffer> {
     match self {
-      EncodedOutput::Bytes(bytes) => JsBuffer::from_slice(cx, bytes),
+      EncodedOutput::Bytes(bytes) => Ok(JsBuffer::external(cx, bytes)),
       EncodedOutput::JpegDpi { data, dpi } => {
         let src = data.as_bytes();
         let mut buffer = cx.buffer(src.len())?;
         let dst = buffer.as_mut_slice(cx);
         dst.copy_from_slice(src);
         if dst.len() >= 18 {
-          dst[13..18].copy_from_slice(dpi);
+          dst[13..18].copy_from_slice(&dpi);
         }
         Ok(buffer)
       }
@@ -889,19 +889,24 @@ impl Page{
           }
 
           "jpg" | "jpeg" => {
-            let jpg_opts = jpeg_encoder::Options {
-                quality: img_quality,
-                downsample: match options.jpeg_downsample{
-                  true => jpeg_encoder::Downsample::BothDirections,
-                  false => jpeg_encoder::Downsample::No,
-                },
-                ..jpeg_encoder::Options::default()
-            };
+            // Fast path: multi-core SIMD Baseline JPEG encoder (sRGB N32, DRI+RST)
+            if let Some(fast_bytes) = crate::fast_jpeg::encode_jpeg_fast(&image, img_quality, options.jpeg_downsample, density) {
+              Some(EncodedOutput::Bytes(fast_bytes))
+            } else {
+              let jpg_opts = jpeg_encoder::Options {
+                  quality: img_quality,
+                  downsample: match options.jpeg_downsample{
+                    true => jpeg_encoder::Downsample::BothDirections,
+                    false => jpeg_encoder::Downsample::No,
+                  },
+                  ..jpeg_encoder::Options::default()
+              };
 
-            jpeg_encoder::encode_image(context, &image, &jpg_opts).map(|data|{
-              let [l, r] = (72 * density as u16).to_be_bytes();
-              EncodedOutput::JpegDpi { data, dpi: [1, l, r, l, r] }
-            })
+              jpeg_encoder::encode_image(context, &image, &jpg_opts).map(|data|{
+                let [l, r] = (72 * density as u16).to_be_bytes();
+                EncodedOutput::JpegDpi { data, dpi: [1, l, r, l, r] }
+              })
+            }
           }
 
           "png" => {

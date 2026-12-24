@@ -6,6 +6,7 @@ mod path;
 mod drawlist;
 mod image;
 mod lanczos;
+mod fast_jpeg;
 mod fast_png;
 mod svg;
 mod pdf;
